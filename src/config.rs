@@ -46,7 +46,7 @@ impl Default for Config {
             font_name: "JetBrains Mono".into(),
             font_size: FontSize::Number(11.0),
             line_height: 1.8,
-            window_width: 1000.0,
+            window_width: 950.0,
             window_height: 600.0,
         }
     }

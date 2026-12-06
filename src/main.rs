@@ -36,7 +36,10 @@ const CLOSE_SIZE: f32 = 24.0;
 /// Thickness of the invisible window resize strips.
 const RESIZE_EDGE: f32 = 5.0;
 /// Radius of the window's corners while it is not maximized.
-const WINDOW_RADIUS: f32 = 10.0;
+const WINDOW_RADIUS: f32 = 8.0;
+/// Outline drawn around the window while it is not maximized.
+const WINDOW_BORDER: f32 = 1.0;
+const WINDOW_BORDER_COLOR: Color = Color::from_rgb8(0x1a, 0x1a, 0x1a);
 /// Size of a tab's unsaved-changes dot relative to its label.
 const DIRTY_DOT_SCALE: f32 = 0.8;
 const DIM_GREY: Color = Color::from_rgb8(0x55, 0x55, 0x55);
@@ -329,9 +332,9 @@ impl Rite {
         digits * self.size_px() * 0.62 + GUTTER_PAD * 2.0
     }
 
-    /// Width of the editor: whatever the gutter leaves of the window.
+    /// Width of the editor: whatever the gutter and the window border leave of the window.
     fn editor_w(&self) -> f32 {
-        (self.viewport_w - self.gutter_w()).max(self.char_px() * 4.0)
+        (self.viewport_w - self.border_w() * 2.0 - self.gutter_w()).max(self.char_px() * 4.0)
     }
 
     /// Where every line wraps at the current width.
@@ -1079,7 +1082,7 @@ impl Rite {
 
     fn tab_bar(&self) -> Element<'_, Message> {
         let p = self.palette;
-        let radius = self.window_radius();
+        let radius = self.inner_radius();
         let mut bar = iced::widget::Row::new().spacing(2);
         for i in 0..self.tabs.len() {
             let doc = if i == self.active { &self.doc } else { &self.tabs[i] };
@@ -1183,6 +1186,16 @@ impl Rite {
     /// The window's corner radius; a maximized window is square.
     fn window_radius(&self) -> f32 {
         if self.maximized { 0.0 } else { WINDOW_RADIUS }
+    }
+
+    /// Width of the window's outline; a maximized window has none.
+    fn border_w(&self) -> f32 {
+        if self.maximized { 0.0 } else { WINDOW_BORDER }
+    }
+
+    /// Corner radius of the bars inside the border, so they follow its inner edge.
+    fn inner_radius(&self) -> f32 {
+        (self.window_radius() - self.border_w()).max(0.0)
     }
 
     /// Invisible strips along the window's edges that resize it; none while maximized.
@@ -1464,7 +1477,7 @@ impl Rite {
             .width(Length::Fill)
             .height(Length::Fill);
 
-        let radius = self.window_radius();
+        let radius = self.inner_radius();
         let mut page = iced::widget::column![self.tab_bar(), body];
         if self.searching {
             let query = &self.search;
@@ -1511,13 +1524,16 @@ impl Rite {
             );
         }
 
+        // Padded by the border's width so the bars inside don't paint over it.
+        let (outer_radius, border_w) = (self.window_radius(), self.border_w());
         let page = container(page)
             .width(Length::Fill)
             .height(Length::Fill)
+            .padding(border_w)
             .style(move |_| container::Style {
                 background: Some(iced::Background::Color(p.background)),
                 text_color: Some(p.foreground),
-                border: iced::border::rounded(radius),
+                border: iced::border::rounded(outer_radius).width(border_w).color(WINDOW_BORDER_COLOR),
                 ..Default::default()
             });
         match self.resize_edges() {
