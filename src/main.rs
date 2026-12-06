@@ -17,6 +17,7 @@ use iced::{
 };
 use std::path::PathBuf;
 use theme::Palette;
+use unicode_segmentation::UnicodeSegmentation;
 
 const POINT_TO_PIXEL: f32 = 4.0 / 3.0;
 const GUTTER_PAD: f32 = 20.0;
@@ -392,6 +393,15 @@ impl Rite {
                     self.doc.last_edit = EditKind::None;
                     let before = self.doc.content.cursor().position;
                     self.doc.content.perform(action.clone());
+                    // A double- or triple-click selects a word or line but leaves the
+                    // cursor at the click point. Put it at the end of the selection.
+                    if matches!(action, Action::SelectWord | Action::SelectLine) {
+                        let click = self.doc.content.cursor().position;
+                        let line = matches!(action, Action::SelectLine);
+                        if let Some((start, end)) = selection_bounds(&self.doc.content, click, line) {
+                            self.doc.content.move_to(Cursor { position: end, selection: Some(start) });
+                        }
+                    }
                     // Up on the first row goes to the start of the line, Down on the last row to the end.
                     if self.doc.content.cursor().position == before {
                         match action {
@@ -1497,6 +1507,31 @@ fn fill_indents(texts: &[String]) -> Vec<usize> {
         .collect()
 }
 
+/// Bounds of the word (or whole line) selected by a double- or triple-click at
+/// `click`, using the same Unicode word boundaries as the editor.
+fn selection_bounds(content: &Content, click: Position, line: bool) -> Option<(Position, Position)> {
+    let text = content.line(click.line)?.text.into_owned();
+    let (start, end) = if line {
+        (0, text.len())
+    } else {
+        (
+            text.unicode_word_indices()
+                .rev()
+                .map(|(i, _)| i)
+                .find(|&i| i < click.column)
+                .unwrap_or(0),
+            text.unicode_word_indices()
+                .map(|(i, w)| i + w.len())
+                .find(|&i| i > click.column)
+                .unwrap_or(text.len()),
+        )
+    };
+    Some((
+        Position { line: click.line, column: start },
+        Position { line: click.line, column: end },
+    ))
+}
+
 fn offset_of(content: &Content, p: Position) -> usize {
     let mut off = 0;
     for (i, l) in content.lines().enumerate() {
@@ -1575,9 +1610,7 @@ fn wrap_selection(content: &mut Content, quote: char, anchor: Position, head: Po
     let forward = (anchor.line, anchor.column) <= (head.line, head.column);
     content.perform(Action::Edit(Edit::Paste(std::sync::Arc::new(format!("{quote}{sel}{quote}")))));
 
-    // Locate the wrapped text from the cursor, which now follows the closing
-    // quote. `anchor` and `head` can't be used: a double- or triple-click
-    // selection reports the click point for both, not the selection's ends.
+    // Locate the wrapped text from the cursor, which now follows the closing quote.
     let after = content.cursor().position;
     let end = Position { line: after.line, column: after.column - quote.len_utf8() };
     let start = match sel.split_once('\n') {
