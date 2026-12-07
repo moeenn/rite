@@ -33,13 +33,6 @@ const PAGE_SCROLL: f32 = 0.75;
 const SCROLLBAR_SHOW: std::time::Duration = std::time::Duration::from_millis(800);
 const SCROLLBAR_FADE: std::time::Duration = std::time::Duration::from_millis(300);
 const CLOSE_SIZE: f32 = 24.0;
-/// Thickness of the invisible window resize strips.
-const RESIZE_EDGE: f32 = 5.0;
-/// Radius of the window's corners while it is not maximized.
-const WINDOW_RADIUS: f32 = 8.0;
-/// Outline drawn around the window while it is not maximized.
-const WINDOW_BORDER: f32 = 1.0;
-const WINDOW_BORDER_COLOR: Color = Color::from_rgb8(0x1a, 0x1a, 0x1a);
 /// Size of a tab's unsaved-changes dot relative to its label.
 const DIRTY_DOT_SCALE: f32 = 0.8;
 const DIM_GREY: Color = Color::from_rgb8(0x55, 0x55, 0x55);
@@ -63,14 +56,6 @@ fn main() -> iced::Result {
         .window_size(Size::new(config.window_width, config.window_height))
         // Unsaved changes are confirmed before quitting; see `Message::CloseWindow`.
         .exit_on_close_request(false)
-        // The tab bar doubles as the title bar; see `Rite::tab_bar` and `Rite::resize_edges`.
-        .decorations(false)
-        // Transparent so the corners outside the rounded page show through.
-        .transparent(true)
-        .style(|_, theme| iced::theme::Style {
-            background_color: Color::TRANSPARENT,
-            text_color: theme.palette().text,
-        })
         .default_font(Rite::font_for(&config))
         .run()
 }
@@ -172,8 +157,6 @@ struct Rite {
     viewport_w: f32,
     /// Height of the scrolled document area, once the scrollable has reported it.
     body_h: Option<f32>,
-    /// The window is maximized: the restore icon is shown and the resize edges are off.
-    maximized: bool,
     /// When the document view last scrolled; the scrollbar is shown for a while after.
     scrolled_at: Option<std::time::Instant>,
     /// The scroll offset last reported, to tell real scrolling from repeated reports.
@@ -247,15 +230,6 @@ enum Message {
     SearchChanged(String),
     SearchNext,
     Shift(bool),
-    /// A press on the empty part of the tab bar: move the window.
-    DragWindow,
-    /// A press on a window edge: resize the window from it.
-    ResizeWindow(window::Direction),
-    Minimize,
-    ToggleMaximize,
-    Maximized(bool),
-    /// A right click on the empty part of the tab bar.
-    WindowMenu,
     /// A frame while the scrollbar fades out.
     ScrollbarFrame,
 }
@@ -305,7 +279,6 @@ impl Rite {
             viewport_h,
             viewport_w,
             body_h: None,
-            maximized: false,
             scrolled_at: None,
             scroll_y: 0.0,
         };
@@ -332,9 +305,9 @@ impl Rite {
         digits * self.size_px() * 0.62 + GUTTER_PAD * 2.0
     }
 
-    /// Width of the editor: whatever the gutter and the window border leave of the window.
+    /// Width of the editor: whatever the gutter leaves of the window.
     fn editor_w(&self) -> f32 {
-        (self.viewport_w - self.border_w() * 2.0 - self.gutter_w()).max(self.char_px() * 4.0)
+        (self.viewport_w - self.gutter_w()).max(self.char_px() * 4.0)
     }
 
     /// Where every line wraps at the current width.
@@ -560,17 +533,7 @@ impl Rite {
             Message::Resized(size) => {
                 self.viewport_h = size.height;
                 self.viewport_w = size.width;
-                // Maximizing also resizes, including from compositor shortcuts.
-                return window::latest().and_then(window::is_maximized).map(Message::Maximized);
             }
-            Message::DragWindow => return window::latest().and_then(window::drag),
-            Message::ResizeWindow(direction) => {
-                return window::latest().and_then(move |id| window::drag_resize(id, direction));
-            }
-            Message::Minimize => return window::latest().and_then(|id| window::minimize(id, true)),
-            Message::ToggleMaximize => return window::latest().and_then(window::toggle_maximize),
-            Message::Maximized(maximized) => self.maximized = maximized,
-            Message::WindowMenu => return window::latest().and_then(window::show_system_menu),
             Message::ScrollbarFrame => {
                 if self.scrollbar_alpha() == 0.0 {
                     self.scrolled_at = None;
@@ -989,7 +952,7 @@ impl Rite {
     }
 
     /// The bar asking whether to close what `self.closing` names and lose its unsaved changes.
-    fn close_bar(&self, radius: f32) -> Option<Element<'_, Message>> {
+    fn close_bar(&self) -> Option<Element<'_, Message>> {
         let (prompt, label, confirm) = match self.closing? {
             Closing::Tab(id) => {
                 let doc = self.docs().find(|d| d.id == id)?;
@@ -1032,9 +995,8 @@ impl Rite {
             )
             .padding([8, 8])
             .width(Length::Fill)
-            .style(move |_| container::Style {
+            .style(|_| container::Style {
                 background: Some(iced::Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.3))),
-                border: iced::border::rounded(iced::border::bottom(radius)),
                 ..Default::default()
             })
             .into(),
@@ -1082,7 +1044,6 @@ impl Rite {
 
     fn tab_bar(&self) -> Element<'_, Message> {
         let p = self.palette;
-        let radius = self.inner_radius();
         let mut bar = iced::widget::Row::new().spacing(2);
         for i in 0..self.tabs.len() {
             let doc = if i == self.active { &self.doc } else { &self.tabs[i] };
@@ -1117,8 +1078,6 @@ impl Rite {
                 .padding(Padding { top: 10.0, right: 4.0, bottom: 10.0, left: 16.0 })
                 .style(move |_| container::Style {
                     background: active.then(|| iced::Background::Color(p.background)),
-                    // The first tab sits in the window's rounded top-left corner.
-                    border: iced::border::rounded(iced::border::top_left(if i == 0 { radius } else { 0.0 })),
                     ..Default::default()
                 });
             // Clicks on the padding around the label activate the tab too; the
@@ -1134,41 +1093,14 @@ impl Rite {
             .direction(scrollable::Direction::Horizontal(
                 scrollable::Scrollbar::new().width(0).scroller_width(0),
             ));
-        let window_button = |icon: WindowIcon, message: Message, hover: Color| {
-            iced::widget::button(canvas(icon).width(Length::Fill).height(Length::Fill))
-                .padding(0)
-                .width(CLOSE_SIZE)
-                .height(CLOSE_SIZE)
-                .on_press(message)
-                .style(move |_, status| round_hover_style(tab_style(p, false), hover, status))
-        };
-        let hover = Color::from_rgba(1.0, 1.0, 1.0, 0.15);
-        let maximize = if self.maximized { WindowIcon::Restore } else { WindowIcon::Maximize };
-        let controls = row![
-            window_button(WindowIcon::Minimize, Message::Minimize, hover),
-            window_button(maximize, Message::ToggleMaximize, hover),
-            window_button(WindowIcon::Close, Message::CloseWindow, Color::from_rgb8(0xe0, 0x3e, 0x3e)),
-        ]
-        .spacing(6);
-
-        let bar = container(
-            row![tabs, controls]
-                .spacing(8)
-                .align_y(alignment::Vertical::Center),
-        )
-        .padding(Padding::ZERO.right(8))
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(iced::Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.3))),
-            border: iced::border::rounded(iced::border::top(radius)),
-            ..Default::default()
-        });
-        // The tab buttons capture their own clicks, so only empty space gets here.
-        iced::widget::mouse_area(bar)
-            .on_press(Message::DragWindow)
-            .on_double_click(Message::ToggleMaximize)
-            .on_right_press(Message::WindowMenu)
-            .into()
+        let bar = container(tabs)
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.3))),
+                ..Default::default()
+            });
+        // The tabs capture their own clicks, so only empty space gets here.
+        iced::widget::mouse_area(bar).on_double_click(Message::NewTab).into()
     }
 
     /// Opacity of the scrollbar from how recently the view scrolled.
@@ -1181,62 +1113,6 @@ impl Rite {
             let fade = (elapsed - SCROLLBAR_SHOW).as_secs_f32() / SCROLLBAR_FADE.as_secs_f32();
             (1.0 - fade).max(0.0)
         }
-    }
-
-    /// The window's corner radius; a maximized window is square.
-    fn window_radius(&self) -> f32 {
-        if self.maximized { 0.0 } else { WINDOW_RADIUS }
-    }
-
-    /// Width of the window's outline; a maximized window has none.
-    fn border_w(&self) -> f32 {
-        if self.maximized { 0.0 } else { WINDOW_BORDER }
-    }
-
-    /// Corner radius of the bars inside the border, so they follow its inner edge.
-    fn inner_radius(&self) -> f32 {
-        (self.window_radius() - self.border_w()).max(0.0)
-    }
-
-    /// Invisible strips along the window's edges that resize it; none while maximized.
-    fn resize_edges(&self) -> Option<Element<'_, Message>> {
-        use iced::mouse::Interaction;
-        use window::Direction;
-        if self.maximized {
-            return None;
-        }
-        let edge = |w: Length, h: Length, direction: Direction, interaction: Interaction| {
-            iced::widget::mouse_area(Space::new().width(w).height(h))
-                .on_press(Message::ResizeWindow(direction))
-                .interaction(interaction)
-        };
-        let e = Length::Fixed(RESIZE_EDGE);
-        let horizontal = |left: Direction, middle: Direction, right: Direction| {
-            row![
-                edge(e, e, left, Interaction::ResizingDiagonallyDown),
-                edge(Length::Fill, e, middle, Interaction::ResizingVertically),
-                edge(e, e, right, Interaction::ResizingDiagonallyUp),
-            ]
-        };
-        // The diagonal cursors are mirrored at the bottom corners.
-        let bottom = row![
-            edge(e, e, Direction::SouthWest, Interaction::ResizingDiagonallyUp),
-            edge(Length::Fill, e, Direction::South, Interaction::ResizingVertically),
-            edge(e, e, Direction::SouthEast, Interaction::ResizingDiagonallyDown),
-        ];
-        Some(
-            iced::widget::column![
-                horizontal(Direction::NorthWest, Direction::North, Direction::NorthEast),
-                row![
-                    edge(e, Length::Fill, Direction::West, Interaction::ResizingHorizontally),
-                    Space::new().width(Length::Fill),
-                    edge(e, Length::Fill, Direction::East, Interaction::ResizingHorizontally),
-                ]
-                .height(Length::Fill),
-                bottom,
-            ]
-            .into(),
-        )
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -1477,7 +1353,6 @@ impl Rite {
             .width(Length::Fill)
             .height(Length::Fill);
 
-        let radius = self.inner_radius();
         let mut page = iced::widget::column![self.tab_bar(), body];
         if self.searching {
             let query = &self.search;
@@ -1500,20 +1375,17 @@ impl Rite {
                     .on_press(Message::SearchNext)
                     .style(|_, status| bar_button_style(DIM_GREY, Color::WHITE, status)),
             );
-            let radius = if self.closing.is_none() && self.status.is_none() { radius } else { 0.0 };
             page = page.push(
                 container(find)
                 .padding([8, 8])
                 .width(Length::Fill)
-                .style(move |_| container::Style {
+                .style(|_| container::Style {
                     background: Some(iced::Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.3))),
-                    border: iced::border::rounded(iced::border::bottom(radius)),
                     ..Default::default()
                 }),
             );
         }
-        // Whichever bar ends up last rounds the window's bottom corners.
-        if let Some(bar) = self.close_bar(if self.status.is_none() { radius } else { 0.0 }) {
+        if let Some(bar) = self.close_bar() {
             page = page.push(bar);
         }
         if let Some(status) = &self.status {
@@ -1524,22 +1396,15 @@ impl Rite {
             );
         }
 
-        // Padded by the border's width so the bars inside don't paint over it.
-        let (outer_radius, border_w) = (self.window_radius(), self.border_w());
-        let page = container(page)
+        container(page)
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding(border_w)
             .style(move |_| container::Style {
                 background: Some(iced::Background::Color(p.background)),
                 text_color: Some(p.foreground),
-                border: iced::border::rounded(outer_radius).width(border_w).color(WINDOW_BORDER_COLOR),
                 ..Default::default()
-            });
-        match self.resize_edges() {
-            Some(edges) => stack![page, edges].into(),
-            None => page.into(),
-        }
+            })
+            .into()
     }
 }
 
@@ -2063,65 +1928,6 @@ impl<M> canvas::Program<M> for Guides {
 const BAR_LINE_H: f32 = 13.0 * 1.3;
 
 /// A magnifying glass drawn in the given color.
-/// The window control buttons' glyphs.
-#[derive(Clone, Copy)]
-enum WindowIcon {
-    Minimize,
-    Maximize,
-    Restore,
-    Close,
-}
-
-impl<M> canvas::Program<M> for WindowIcon {
-    type State = ();
-
-    fn draw(
-        &self,
-        _: &(),
-        renderer: &iced::Renderer,
-        _: &Theme,
-        bounds: iced::Rectangle,
-        _: iced::mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        use iced::Point;
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let stroke = canvas::Stroke::default().with_color(Color::WHITE).with_width(1.2);
-        // A 10px glyph centred in the button.
-        let s = 10.0;
-        let (x, y) = ((bounds.width - s) / 2.0, (bounds.height - s) / 2.0);
-        match self {
-            WindowIcon::Minimize => {
-                let y = y + s / 2.0;
-                frame.stroke(&canvas::Path::line(Point::new(x, y), Point::new(x + s, y)), stroke);
-            }
-            WindowIcon::Maximize => {
-                frame.stroke(&canvas::Path::rectangle(Point::new(x, y), Size::new(s, s)), stroke);
-            }
-            WindowIcon::Restore => {
-                let back = 3.0;
-                let size = Size::new(s - back, s - back);
-                frame.stroke(&canvas::Path::rectangle(Point::new(x, y + back), size), stroke);
-                frame.stroke(
-                    &canvas::Path::new(|b| {
-                        b.move_to(Point::new(x + back, y + back));
-                        b.line_to(Point::new(x + back, y));
-                        b.line_to(Point::new(x + s, y));
-                        b.line_to(Point::new(x + s, y + s - back));
-                        b.line_to(Point::new(x + s - back, y + s - back));
-                    }),
-                    stroke,
-                );
-            }
-            WindowIcon::Close => {
-                let stroke = stroke.with_line_cap(canvas::LineCap::Round);
-                frame.stroke(&canvas::Path::line(Point::new(x, y), Point::new(x + s, y + s)), stroke);
-                frame.stroke(&canvas::Path::line(Point::new(x + s, y), Point::new(x, y + s)), stroke);
-            }
-        }
-        vec![frame.into_geometry()]
-    }
-}
-
 struct SearchIcon(Color);
 
 impl<M> canvas::Program<M> for SearchIcon {
