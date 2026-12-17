@@ -324,7 +324,7 @@ impl Rite {
         for l in self.doc.content.lines() {
             let b = wrap_line(&l.text, wrap);
             starts.push(row);
-            row += b.len();
+            row += b.len().max(1);
             breaks.push(b);
         }
         starts.push(row);
@@ -1127,10 +1127,17 @@ impl Rite {
         let gutter_w = self.gutter_w();
         let layout = self.layout();
         let starts = &layout.starts;
+
+        let line_of = |row: usize| starts.partition_point(|&s| s <= row).saturating_sub(1).min(count - 1);
+        let first = line_of((self.doc.offset_y / lh) as usize).saturating_sub(1);
+        let last = (line_of(((self.doc.offset_y + self.viewport_h) / lh) as usize) + 2).min(count);
+        let visible = first..last.max(first);
+
+        // Only the visible numbers are laid out; a spacer stands in for the rest.
         // Wrapped lines get blank gutter rows after their number.
         let mut numbers = String::new();
-        for n in 0..count {
-            if n > 0 {
+        for n in visible.clone() {
+            if n > first {
                 numbers.push('\n');
             }
             numbers.push_str(&(n + 1).to_string());
@@ -1140,6 +1147,7 @@ impl Rite {
         }
 
         let gutter = iced::widget::column![
+            Space::new().height(starts[first] as f32 * lh),
             container(
                 text(numbers)
                     .font(self.font)
@@ -1278,12 +1286,13 @@ impl Rite {
                 selection: p.selection,
             });
 
-        let line_of = |row: usize| starts.partition_point(|&s| s <= row).saturating_sub(1).min(count - 1);
-        let first = line_of((self.doc.offset_y / lh) as usize).saturating_sub(1);
-        let last = (line_of(((self.doc.offset_y + self.viewport_h) / lh) as usize) + 2).min(count);
-        let visible = first..last.max(first);
-
-        let texts: Vec<String> = self.doc.content.lines().map(|l| l.text.to_string()).collect();
+        // The visible lines, widened to the nearest non-blank line on either
+        // side, which is all the indent guides of blank lines depend on.
+        let text_at = |i: usize| self.doc.content.line(i).map(|l| l.text.into_owned());
+        let blank = |i: usize| text_at(i).is_none_or(|t| indent_columns(&t).is_none());
+        let lo = (0..visible.start).rev().find(|&i| !blank(i)).unwrap_or(0);
+        let hi = (visible.end..count).find(|&i| !blank(i)).map_or(count, |i| i + 1);
+        let texts: Vec<String> = (lo..hi).filter_map(text_at).collect();
         let cur = self.doc.content.cursor();
         let needle = self.doc.content.selection().filter(|s| !s.is_empty() && !s.contains('\n'));
 
@@ -1295,7 +1304,7 @@ impl Rite {
             });
             let n_chars = needle.chars().count();
             for line in visible.clone() {
-                let Some(t) = texts.get(line) else { break };
+                let Some(t) = texts.get(line - lo) else { break };
                 for (byte, _) in t.match_indices(needle.as_str()) {
                     if line == own.line && byte == own.column {
                         continue;
@@ -1310,8 +1319,8 @@ impl Rite {
         let mut found = Vec::new();
         let mut found_total = 0;
         if let Some(needle) = &needle {
-            for (line, t) in texts.iter().enumerate() {
-                for m in find_all(t, needle) {
+            for (line, l) in self.doc.content.lines().enumerate() {
+                for m in find_all(&l.text, needle) {
                     found_total += 1;
                     if visible.contains(&line) {
                         found.push((line, m.col, needle.len()));
@@ -1322,12 +1331,12 @@ impl Rite {
 
         let guides = Guides {
             first,
-            layout: layout.clone(),
-            indents: fill_indents(&texts)[visible].to_vec(),
+            indents: fill_indents(&texts)[visible.start - lo..visible.end - lo].to_vec(),
+            layout,
             matches,
             found,
             caret: cur.selection.map(|_| {
-                let col = texts.get(cur.position.line).map_or(0, |t| {
+                let col = text_at(cur.position.line).map_or(0, |t| {
                     t[..cur.position.column.min(t.len())].chars().count()
                 });
                 (cur.position.line, col)
@@ -1413,7 +1422,8 @@ impl Rite {
 struct Layout {
     /// First visual row of every line, plus the total row count as a last entry.
     starts: Vec<usize>,
-    /// Per line, the character column each visual row begins at.
+    /// Per line, the character column each visual row begins at; empty for
+    /// a line that does not wrap.
     breaks: Vec<Vec<usize>>,
 }
 
@@ -1432,6 +1442,9 @@ impl Layout {
     fn at_row_end(&self, line: usize, col: usize) -> (usize, usize, usize) {
         let line = line.min(self.breaks.len().saturating_sub(1));
         let b = &self.breaks[line];
+        if b.is_empty() {
+            return (self.starts[line], col, usize::MAX);
+        }
         let r = b.partition_point(|&s| s <= col).saturating_sub(1);
         (self.starts[line] + r, col - b[r], b.get(r + 1).copied().unwrap_or(usize::MAX))
     }
@@ -1453,6 +1466,8 @@ const WRAP_CACHE_LIMIT: usize = 100_000;
 struct WrapCache {
     wrap: Option<Wrap>,
     buffer: Option<iced::advanced::graphics::text::cosmic_text::Buffer>,
+    /// Advance of the widest printable ASCII glyph, measured once per `wrap`.
+    ascii_max: Option<f32>,
     lines: std::collections::HashMap<String, Vec<usize>>,
 }
 
@@ -1460,20 +1475,31 @@ thread_local! {
     static WRAP_CACHE: std::cell::RefCell<WrapCache> = std::cell::RefCell::new(WrapCache {
         wrap: None,
         buffer: None,
+        ascii_max: None,
         lines: std::collections::HashMap::new(),
     });
 }
 
-/// Character columns at which each visual row of `text` begins. The line is
-/// laid out by the same text engine and settings as the editor, so line
-/// breaking rules (after `-`, `/`, ...) and hanging spaces match exactly.
+/// Character columns at which each visual row of `text` begins, or nothing
+/// when it fits on one row. The line is laid out by the same text engine and
+/// settings as the editor, so line breaking rules (after `-`, `/`, ...) and
+/// hanging spaces match exactly.
 fn wrap_line(text: &str, wrap: Wrap) -> Vec<usize> {
     use iced::advanced::graphics::text::{cosmic_text, font_system, to_attributes};
     WRAP_CACHE.with_borrow_mut(|cache| {
         if cache.wrap != Some(wrap) || cache.lines.len() > WRAP_CACHE_LIMIT {
             cache.lines.clear();
             cache.buffer = None;
+            cache.ascii_max = None;
             cache.wrap = Some(wrap);
+        }
+        // Most lines are short ASCII: when even the widest glyph repeated
+        // cannot reach the width, the line cannot wrap and needs no shaping.
+        if let Some(max) = cache.ascii_max
+            && (text.len() as f32) * max < wrap.width
+            && text.bytes().all(|b| (0x20..0x7f).contains(&b))
+        {
+            return Vec::new();
         }
         if let Some(b) = cache.lines.get(text) {
             return b.clone();
@@ -1487,6 +1513,13 @@ fn wrap_line(text: &str, wrap: Wrap) -> Vec<usize> {
             b.set_size(fs, Some(wrap.width), None);
             b
         });
+        if cache.ascii_max.is_none() {
+            let ascii: String = (0x20u8..0x7f).map(char::from).collect();
+            buffer.set_text(fs, &ascii, &to_attributes(wrap.font), cosmic_text::Shaping::Advanced, None);
+            buffer.shape_until_scroll(fs, false);
+            let max = buffer.layout_runs().flat_map(|run| run.glyphs.iter().map(|g| g.w)).fold(0.0, f32::max);
+            cache.ascii_max = Some(max);
+        }
         buffer.set_text(fs, text, &to_attributes(wrap.font), cosmic_text::Shaping::Advanced, None);
         buffer.shape_until_scroll(fs, false);
         let mut breaks = vec![0];
@@ -1494,6 +1527,9 @@ fn wrap_line(text: &str, wrap: Wrap) -> Vec<usize> {
             if let Some(byte) = run.glyphs.iter().map(|g| g.start).min() {
                 breaks.push(text.get(..byte).map_or(0, |t| t.chars().count()));
             }
+        }
+        if breaks.len() == 1 {
+            breaks.clear();
         }
         cache.lines.insert(text.to_string(), breaks.clone());
         breaks
