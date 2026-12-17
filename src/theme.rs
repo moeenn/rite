@@ -1,4 +1,21 @@
-use iced::Color;
+/// An opaque sRGB colour.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Color {
+    /// `#rrggbb`, as CSS takes it.
+    pub fn css(self) -> String {
+        format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+    }
+
+    pub fn rgba(self, alpha: f32) -> relm4::gtk::gdk::RGBA {
+        relm4::gtk::gdk::RGBA::new(self.r as f32 / 255.0, self.g as f32 / 255.0, self.b as f32 / 255.0, alpha)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
@@ -14,7 +31,7 @@ pub struct Palette {
 }
 
 fn hex(s: u32) -> Color {
-    Color::from_rgb8((s >> 16) as u8, (s >> 8) as u8, s as u8)
+    Color { r: (s >> 16) as u8, g: (s >> 8) as u8, b: s as u8 }
 }
 
 impl Palette {

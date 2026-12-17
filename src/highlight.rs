@@ -1,6 +1,4 @@
-use crate::theme::Palette;
-use iced::Color;
-use iced::advanced::text::highlighter::{self, Format};
+use crate::theme::{Color, Palette};
 use std::ops::Range;
 use std::path::Path;
 
@@ -354,60 +352,50 @@ fn from_shebang(first_line: &str) -> Option<Lang> {
     })
 }
 
+/// What a highlighted span of text is; each kind has its own text tag.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Settings {
-    pub palette: Palette,
-    /// `None` leaves the text uncoloured.
-    pub lang: Option<Lang>,
-    /// Changes when another document is shown, which makes the editor
-    /// highlight the new text from its first line.
-    pub doc_id: u64,
+pub enum Kind {
+    Keyword,
+    String,
+    Number,
+    Comment,
+    Type,
 }
 
-/// A small per-line tokenizer. It carries no state across lines, so
-/// multi-line block comments and strings are not recognised.
-pub struct Syntax {
-    settings: Settings,
-    line: usize,
-}
+impl Kind {
+    pub const ALL: [Kind; 5] = [Kind::Keyword, Kind::String, Kind::Number, Kind::Comment, Kind::Type];
 
-impl highlighter::Highlighter for Syntax {
-    type Settings = Settings;
-    type Highlight = Color;
-    type Iterator<'a> = std::vec::IntoIter<(Range<usize>, Color)>;
-
-    fn new(settings: &Settings) -> Self {
-        Self { settings: *settings, line: 0 }
-    }
-
-    fn update(&mut self, new_settings: &Settings) {
-        self.settings = *new_settings;
-        self.line = 0;
-    }
-
-    fn change_line(&mut self, line: usize) {
-        self.line = self.line.min(line);
-    }
-
-    fn highlight_line(&mut self, line: &str) -> Self::Iterator<'_> {
-        self.line += 1;
-        match self.settings.lang {
-            Some(Lang::Markdown) => markdown(line, &self.settings.palette).into_iter(),
-            Some(lang) => tokenize(line, &self.settings.palette, &lang.spec()).into_iter(),
-            None => Vec::new().into_iter(),
+    pub fn tag(self) -> &'static str {
+        match self {
+            Kind::Keyword => "keyword",
+            Kind::String => "string",
+            Kind::Number => "number",
+            Kind::Comment => "comment",
+            Kind::Type => "type",
         }
     }
 
-    fn current_line(&self) -> usize {
-        self.line
+    pub fn color(self, p: &Palette) -> Color {
+        match self {
+            Kind::Keyword => p.keyword,
+            Kind::String => p.string,
+            Kind::Number => p.number,
+            Kind::Comment => p.comment,
+            Kind::Type => p.type_name,
+        }
     }
 }
 
-pub fn format(color: &Color, _theme: &iced::Theme) -> Format<iced::Font> {
-    Format { color: Some(*color), font: None }
+/// Highlighted byte ranges of one line. The tokenizer carries no state
+/// across lines, so multi-line block comments and strings are not recognised.
+pub fn line(lang: Lang, line: &str) -> Vec<(Range<usize>, Kind)> {
+    match lang {
+        Lang::Markdown => markdown(line),
+        lang => tokenize(line, &lang.spec()),
+    }
 }
 
-fn tokenize(line: &str, p: &Palette, spec: &Spec) -> Vec<(Range<usize>, Color)> {
+fn tokenize(line: &str, spec: &Spec) -> Vec<(Range<usize>, Kind)> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -417,13 +405,13 @@ fn tokenize(line: &str, p: &Palette, spec: &Spec) -> Vec<(Range<usize>, Color)> 
         let rest = &line[i..];
 
         if spec.line_comments.iter().any(|m| rest.starts_with(m)) {
-            out.push((i..line.len(), p.comment));
+            out.push((i..line.len(), Kind::Comment));
             break;
         }
 
         if spec.block_comments && rest.starts_with("/*") {
             let end = rest[2..].find("*/").map_or(line.len(), |e| i + 2 + e + 2);
-            out.push((i..end, p.comment));
+            out.push((i..end, Kind::Comment));
             i = end;
             continue;
         }
@@ -438,7 +426,7 @@ fn tokenize(line: &str, p: &Palette, spec: &Spec) -> Vec<(Range<usize>, Color)> 
                 j += 1;
             }
             let end = (j + 1).min(line.len());
-            out.push((i..end, p.string));
+            out.push((i..end, Kind::String));
             i = end;
             continue;
         }
@@ -448,7 +436,7 @@ fn tokenize(line: &str, p: &Palette, spec: &Spec) -> Vec<(Range<usize>, Color)> 
             while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'.' || bytes[j] == b'_') {
                 j += 1;
             }
-            out.push((i..j, p.number));
+            out.push((i..j, Kind::Number));
             i = j;
             continue;
         }
@@ -460,13 +448,13 @@ fn tokenize(line: &str, p: &Palette, spec: &Spec) -> Vec<(Range<usize>, Color)> 
             }
             let word = &line[i..j];
             if spec.keywords.contains(&word) {
-                out.push((i..j, p.keyword));
+                out.push((i..j, Kind::Keyword));
             } else if spec.literals.contains(&word) {
-                out.push((i..j, p.number));
+                out.push((i..j, Kind::Number));
             } else if spec.types.contains(&word)
                 || (spec.capitalized_types && word.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
             {
-                out.push((i..j, p.type_name));
+                out.push((i..j, Kind::Type));
             }
             i = j;
             continue;
@@ -482,7 +470,7 @@ fn tokenize(line: &str, p: &Palette, spec: &Spec) -> Vec<(Range<usize>, Color)> 
 /// Markdown, line by line: headings, list markers and rules at the start of
 /// the line, then inline code, bold and italic. Fenced code blocks span
 /// lines, so they are not recognised.
-fn markdown(line: &str, p: &Palette) -> Vec<(Range<usize>, Color)> {
+fn markdown(line: &str) -> Vec<(Range<usize>, Kind)> {
     let mut out = Vec::new();
     let indent = line.len() - line.trim_start_matches(' ').len();
     let rest = &line[indent..];
@@ -494,15 +482,15 @@ fn markdown(line: &str, p: &Palette) -> Vec<(Range<usize>, Color)> {
         && rule.chars().all(|r| r == c || r == ' ')
         && rule.chars().filter(|r| *r == c).count() >= 3
     {
-        out.push((indent..indent + rule.len(), p.keyword));
+        out.push((indent..indent + rule.len(), Kind::Keyword));
         return out;
     }
 
     // `#` to `######` followed by a space (or nothing) is a heading.
     let hashes = rest.bytes().take_while(|b| *b == b'#').count();
     if (1..=6).contains(&hashes) && (rest.len() == hashes || rest[hashes..].starts_with(' ')) {
-        out.push((indent..indent + hashes, p.keyword));
-        out.push((indent + hashes..line.len(), p.type_name));
+        out.push((indent..indent + hashes, Kind::Keyword));
+        out.push((indent + hashes..line.len(), Kind::Type));
         return out;
     }
 
@@ -520,16 +508,16 @@ fn markdown(line: &str, p: &Palette) -> Vec<(Range<usize>, Color)> {
         let after = &rest[marker + 1..];
         let task = ["[ ]", "[x]", "[X]"].iter().any(|t| after.starts_with(t));
         let len = if task { marker + 4 } else { marker };
-        out.push((indent..indent + len, p.keyword));
+        out.push((indent..indent + len, Kind::Keyword));
         start = indent + len;
     }
 
-    inline(line, start, p, &mut out);
+    inline(line, start, &mut out);
     out
 }
 
 /// `code`, **bold** and *italic* from byte `i` on.
-fn inline(line: &str, mut i: usize, p: &Palette, out: &mut Vec<(Range<usize>, Color)>) {
+fn inline(line: &str, mut i: usize, out: &mut Vec<(Range<usize>, Kind)>) {
     let bytes = line.as_bytes();
     while i < bytes.len() {
         let rest = &line[i..];
@@ -539,9 +527,9 @@ fn inline(line: &str, mut i: usize, p: &Palette, out: &mut Vec<(Range<usize>, Co
                 i += 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
                 continue;
             }
-            b'`' => rest[1..].find('`').map(|e| (e + 2, p.string)),
-            b'*' if rest.starts_with("**") => emphasis(rest, "**").map(|e| (e, p.number)),
-            b'*' => emphasis(rest, "*").map(|e| (e, p.type_name)),
+            b'`' => rest[1..].find('`').map(|e| (e + 2, Kind::String)),
+            b'*' if rest.starts_with("**") => emphasis(rest, "**").map(|e| (e, Kind::Number)),
+            b'*' => emphasis(rest, "*").map(|e| (e, Kind::Type)),
             _ => None,
         };
         match span {
